@@ -1,1 +1,1 @@
-Twin Bridge City: Reborn 0.2.0 (build 2), Unity 6000.7.0f1, iOS Xcode export
+Twin Bridge City: Reborn 0.4.0 (build 4), Unity 6000.7.0f1, iOS Xcode export
