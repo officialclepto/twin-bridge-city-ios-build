@@ -1,0 +1,98 @@
+# Builds an unsigned iPhone IPA from an encrypted Unity Xcode project (locked/). The password is the repository secret IPA_KEY.
+# Everything posted back (the IPA, the build log) is encrypted with the same password. No Apple or Unity credentials are used.
+name: Build unsigned IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write   # the encrypted result is pushed to the "result" branch
+concurrency:
+  group: ipa
+  cancel-in-progress: true
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      IPA_KEY: ${{ secrets.IPA_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unlock the Xcode project
+        run: |
+          set -euo pipefail
+          export IPA_KEY="$(printf %s "${IPA_KEY:-}" | tr -d '[:space:]')"   # a pasted line end does not count
+          echo "password characters: ${#IPA_KEY}"
+          [ -n "${IPA_KEY:-}" ] || { echo "The IPA_KEY secret is not set (Settings > Secrets and variables > Actions)."; exit 1; }
+          OSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"; [ -x "$OSSL" ] || OSSL=openssl
+          echo "OSSL=$OSSL" >> "$GITHUB_ENV"
+          cat locked/xcode.zip.enc.part* | "$OSSL" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass env:IPA_KEY > "$RUNNER_TEMP/xcode.zip"
+          test "$(shasum -a 256 "$RUNNER_TEMP/xcode.zip" | cut -d' ' -f1)" = "$(tr -d '[:space:]' < locked/zip.sha256)"
+          mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q "$RUNNER_TEMP/xcode.zip" -d "$RUNNER_TEMP/proj"
+          rm -f "$RUNNER_TEMP/xcode.zip"
+          echo "unlocked: $(find "$RUNNER_TEMP/proj" -type f | wc -l) files"
+
+      - name: Pick the newest Xcode with the iOS SDK
+        run: |
+          set -euo pipefail
+          for XC in $(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -Vr); do
+            if DEVELOPER_DIR="$XC/Contents/Developer" xcodebuild -showsdks 2>/dev/null | grep -q -- "-sdk iphoneos"; then
+              sudo xcode-select -s "$XC"; break
+            fi
+          done
+          xcodebuild -version
+
+      - name: Build (unsigned)
+        working-directory: ${{ runner.temp }}/proj/iOS-Xcode
+        run: |
+          set -uo pipefail
+          xcodebuild -project Unity-iPhone.xcodeproj -scheme Unity-iPhone -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            build > "$RUNNER_TEMP/xcodebuild.log" 2>&1
+          code=$?
+          # the public log says only how it went; the details go back encrypted
+          echo "errors: $(grep -c 'error:' "$RUNNER_TEMP/xcodebuild.log" || true)"
+          grep -E "^\*\* BUILD" "$RUNNER_TEMP/xcodebuild.log" | tail -2 || true
+          exit $code
+
+      - name: Package the IPA
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products/Release-iphoneos" -maxdepth 1 -name "*.app" -type d | head -1)
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/TwinBridgeCity-unsigned.ipa" Payload)
+          echo "IPA built: $(du -h "$RUNNER_TEMP/TwinBridgeCity-unsigned.ipa" | cut -f1)"
+
+      - name: Publish the encrypted result to the "result" branch
+        if: always()
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          export IPA_KEY="$(printf %s "${IPA_KEY:-}" | tr -d '[:space:]')"   # a pasted line end does not count
+          OSSL="${OSSL:-openssl}"
+          lock() { "$OSSL" enc -aes-256-cbc -salt -pbkdf2 -iter 600000 -md sha256 -pass env:IPA_KEY -in "$1" -out "$2"; }
+          mkdir -p "$RUNNER_TEMP/out" && cd "$RUNNER_TEMP/out"
+          git init -q -b result
+          if [ -f "$RUNNER_TEMP/TwinBridgeCity-unsigned.ipa" ] && [ -n "${IPA_KEY:-}" ]; then
+            shasum -a 256 "$RUNNER_TEMP/TwinBridgeCity-unsigned.ipa" | cut -d' ' -f1 > ipa.sha256
+            lock "$RUNNER_TEMP/TwinBridgeCity-unsigned.ipa" "$RUNNER_TEMP/ipa.enc"
+            split -b 45m -a 2 "$RUNNER_TEMP/ipa.enc" TwinBridgeCity-unsigned.ipa.enc.part
+            echo success > STATUS
+          else
+            echo failed > STATUS
+          fi
+          if [ -f "$RUNNER_TEMP/xcodebuild.log" ] && [ -n "${IPA_KEY:-}" ]; then
+            { grep -nE "error:|\*\* BUILD" "$RUNNER_TEMP/xcodebuild.log" | head -300; echo ----; tail -400 "$RUNNER_TEMP/xcodebuild.log"; } > "$RUNNER_TEMP/log.txt"
+            lock "$RUNNER_TEMP/log.txt" log.txt.enc
+          fi
+          xcodebuild -version > xcode.txt 2>&1 || true
+          echo "$GITHUB_SHA" > SOURCE_COMMIT
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "IPA build for $GITHUB_SHA: $(cat STATUS)"
+          git push -fq "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" result
